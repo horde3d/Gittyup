@@ -1,12 +1,14 @@
 #include "Test.h"
 #include "conf/Settings.h"
 #include "ui/DoubleTreeWidget.h"
+#include "ui/BlameEditor.h"
 #include "ui/MainWindow.h"
 #include "ui/RepoView.h"
 #include "ui/TreeView.h"
 #include "ui/DiffView/DiffView.h"
 #include "ui/DiffView/HunkWidget.h"
 
+#include <QLineEdit>
 #include <QPushButton>
 #include <QScrollBar>
 #include <QStackedWidget>
@@ -57,6 +59,7 @@ class TestDiffView : public QObject {
 
 private slots:
   void viewButtonsTrackDisplayedView();
+  void findsInSelectedDiffAndBlame();
   void loadsUntilScrollbarVisible_data();
   void loadsUntilScrollbarVisible();
 };
@@ -88,7 +91,8 @@ void TestDiffView::viewButtonsTrackDisplayedView() {
 
   auto diffView = doubleTree->findChild<DiffView *>();
   QVERIFY(diffView);
-  auto stack = qobject_cast<QStackedWidget *>(diffView->parentWidget());
+  auto stack =
+      qobject_cast<QStackedWidget *>(diffView->parentWidget()->parentWidget());
   QVERIFY(stack);
   QPushButton *diffButton = nullptr;
   QPushButton *blameButton = nullptr;
@@ -102,20 +106,119 @@ void TestDiffView::viewButtonsTrackDisplayedView() {
   QVERIFY(blameButton);
   QVERIFY(diffButton->isChecked());
   QVERIFY(!blameButton->isChecked());
-  QCOMPARE(stack->currentWidget(), diffView);
+  QCOMPARE(stack->currentWidget(), diffView->parentWidget());
   QCOMPARE(tree->selectionMode(), QAbstractItemView::ExtendedSelection);
 
   blameButton->click();
   QVERIFY(blameButton->isChecked());
   QVERIFY(!diffButton->isChecked());
-  QVERIFY(stack->currentWidget() != diffView);
+  QVERIFY(stack->currentWidget() != diffView->parentWidget());
   QCOMPARE(tree->selectionMode(), QAbstractItemView::SingleSelection);
 
   diffButton->click();
   QVERIFY(diffButton->isChecked());
   QVERIFY(!blameButton->isChecked());
-  QCOMPARE(stack->currentWidget(), diffView);
+  QCOMPARE(stack->currentWidget(), diffView->parentWidget());
   QCOMPARE(tree->selectionMode(), QAbstractItemView::ExtendedSelection);
+}
+
+void TestDiffView::findsInSelectedDiffAndBlame() {
+  Settings::instance()->setValue(Setting::Id::ShowChangedFilesAsList, false);
+  ScratchRepository repo;
+  QDir workdir = repo->workdir();
+  QVERIFY(workdir.mkpath("files"));
+  auto before = contents(true, "before");
+  QVERIFY(writeFiles(workdir, before));
+  repo->index().setStaged(before.keys(), true);
+  QVERIFY(repo->commit("initial"));
+  auto after = contents(true, "after");
+  after["files/file054.txt"] = "unique-search-target\n";
+  after["files/file055.txt"] = "unique-search-target\n";
+  QVERIFY(writeFiles(workdir, after));
+  repo->index().setStaged(after.keys(), true);
+  QVERIFY(repo->commit("change"));
+
+  MainWindow window(repo);
+  window.show();
+  QVERIFY(qWaitForWindowExposed(&window));
+  RepoView *repoView = window.currentView();
+  repoView->selectFirstCommit();
+  QTRY_VERIFY_WITH_TIMEOUT(repoView->diff().isValid() &&
+                               !repoView->diff().isStatusDiff(),
+                           10000);
+  auto doubleTree = repoView->findChild<DoubleTreeWidget *>();
+  QVERIFY(doubleTree);
+  auto tree = doubleTree->findChild<TreeView *>("Unstaged");
+  QVERIFY(tree);
+  QTRY_COMPARE_WITH_TIMEOUT(tree->model()->rowCount(), 1, 10000);
+  QModelIndex folder = tree->model()->index(0, 0);
+  tree->selectionModel()->select(folder, QItemSelectionModel::ClearAndSelect);
+
+  auto diffView = doubleTree->findChild<DiffView *>();
+  QVERIFY(diffView);
+  QVERIFY(diffView->editors().size() < kHunkCount);
+  auto diffFind = diffView->parentWidget()->findChild<FindWidget *>();
+  QVERIFY(diffFind);
+  FindWidget::setText(QString());
+  window.activateWindow();
+  tree->setFocus();
+  QTest::keyClick(tree, Qt::Key_F, Qt::ControlModifier);
+  QTRY_VERIFY(diffFind->isVisible());
+  auto field = diffFind->findChild<QLineEdit *>();
+  QVERIFY(field);
+  field->setText("unique-search-target");
+  QCOMPARE(diffView->editors().size(), kHunkCount);
+  int matches = 0;
+  TextEditor *matchedEditor = nullptr;
+  for (TextEditor *editor : diffView->editors()) {
+    if (editor->getSelText() == "unique-search-target") {
+      matchedEditor = editor;
+      ++matches;
+    }
+  }
+  QCOMPARE(matches, 1);
+  QVERIFY(matchedEditor);
+  QTRY_VERIFY(diffView->verticalScrollBar()->value() > 0);
+
+  repoView->findNext();
+  TextEditor *nextEditor = nullptr;
+  for (TextEditor *editor : diffView->editors()) {
+    if (editor->getSelText() == "unique-search-target")
+      nextEditor = editor;
+  }
+  QVERIFY(nextEditor);
+  QVERIFY(nextEditor != matchedEditor);
+  repoView->findPrevious();
+  QCOMPARE(matchedEditor->getSelText(), QString("unique-search-target"));
+
+  field->setText("text-not-in-any-hunk");
+  repoView->findNext();
+  repoView->findPrevious();
+
+  auto buttons = doubleTree->findChildren<QPushButton *>();
+  QPushButton *blameButton = nullptr;
+  for (QPushButton *button : buttons) {
+    if (button->text() == DoubleTreeWidget::tr("Blame"))
+      blameButton = button;
+  }
+  QVERIFY(blameButton);
+  tree->expandAll();
+  QModelIndex file = tree->model()->index(55, 0, folder);
+  QVERIFY(file.isValid());
+  tree->selectionModel()->select(file, QItemSelectionModel::ClearAndSelect);
+  blameButton->click();
+  repoView->find();
+  auto blameEditor = doubleTree->findChild<BlameEditor *>();
+  QVERIFY(blameEditor);
+  auto blameFind = blameEditor->findChild<FindWidget *>();
+  QVERIFY(blameFind);
+  QVERIFY(blameFind->isVisible());
+  auto blameField = blameFind->findChild<QLineEdit *>();
+  QVERIFY(blameField);
+  blameField->setText("unique-search-target");
+  auto editor = blameEditor->findChild<TextEditor *>();
+  QVERIFY(editor);
+  QCOMPARE(editor->getSelText(), QString("unique-search-target"));
 }
 
 void TestDiffView::loadsUntilScrollbarVisible_data() {

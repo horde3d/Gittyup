@@ -19,6 +19,7 @@ class QLineEdit;
 
 class EditorProvider {
 public:
+  virtual void prepareSearch() {}
   virtual QList<TextEditor *> editors() = 0;
   virtual void ensureVisible(TextEditor *editor, int pos) = 0;
 };
@@ -31,7 +32,8 @@ public:
   // advance if the current selection already matches the search term.
   enum Direction { Backward, Forward, Advance };
 
-  FindWidget(EditorProvider *provider, QWidget *parent = nullptr);
+  FindWidget(EditorProvider *provider, QWidget *parent = nullptr,
+             bool searchFromStart = false);
 
   void reset();
 
@@ -77,6 +79,7 @@ private:
 
   int mEditorIndex = 0;
   EditorProvider *mEditorProvider;
+  bool mSearchFromStart;
 
   QLabel *mHits;
   QLineEdit *mField;

@@ -22,6 +22,7 @@
 #include <QScrollBar>
 #include <QPushButton>
 #include <QMimeData>
+#include <QPointer>
 #include <QScopedValueRollback>
 
 namespace {
@@ -343,8 +344,9 @@ void DiffView::updateFiles() {
     fetchMore();
 }
 
+void DiffView::prepareSearch() { fetchAll(); }
+
 QList<TextEditor *> DiffView::editors() {
-  fetchAll();
   QList<TextEditor *> editors;
   for (QWidget *widget : mFiles) {
     for (HunkWidget *hunk : static_cast<FileWidget *>(widget)->hunks())
@@ -361,17 +363,28 @@ void DiffView::ensureVisible(TextEditor *editor, int pos) {
   FileWidget *file = static_cast<FileWidget *>(hunk->parentWidget());
   file->header()->disclosureButton()->setChecked(true);
 
-  int fileY = hunk->parentWidget()->y();
-  int y = fileY + hunk->y() + editor->y() + editor->pointYFromPosition(pos);
+  QPointer<TextEditor> current(editor);
+  QPointer<FileWidget> currentFile(file);
+  QTimer::singleShot(0, this, [this, current, currentFile, pos] {
+    if (!current || !currentFile || !mFiles.contains(currentFile) ||
+        current->selectionStart() != pos)
+      return;
 
-  QScrollBar *scrollBar = verticalScrollBar();
-  int val = scrollBar->value();
-  int step = scrollBar->pageStep();
-  if (y < val) {
-    scrollBar->setValue(y);
-  } else if (y >= val + step) {
-    scrollBar->setValue(y - step + editor->textHeight(0));
-  }
+    auto hunk = static_cast<HunkWidget *>(current->parentWidget());
+    hunk->layout()->activate();
+    currentFile->layout()->activate();
+    widget()->layout()->activate();
+    int y = current
+                ->mapTo(widget(), QPoint(0, current->pointYFromPosition(pos)))
+                .y();
+    QScrollBar *scrollBar = verticalScrollBar();
+    int val = scrollBar->value();
+    int step = scrollBar->pageStep();
+    if (y < val)
+      scrollBar->setValue(y);
+    else if (y >= val + step)
+      scrollBar->setValue(y - step + current->textHeight(0));
+  });
 }
 
 void DiffView::dropEvent(QDropEvent *event) {
@@ -404,11 +417,19 @@ bool DiffView::canFetchMore() {
       return true;
   }
 
-  auto dtw = dynamic_cast<DoubleTreeWidget *>(
-      mParent); // for an unknown reason parent() and p are not the same
-  assert(dtw);
-  return mDiff.isValid() &&
-         mFiles.size() < mDiffTreeModel->fileCount(dtw->selectedIndex());
+  return mDiff.isValid() && mFiles.size() < selectedFileIndices().size();
+}
+
+QList<QModelIndex> DiffView::selectedFileIndices() const {
+  auto dtw = static_cast<DoubleTreeWidget *>(mParent);
+  QList<QModelIndex> indices;
+  for (const QModelIndex &index : dtw->selectedIndices()) {
+    for (const QModelIndex &file : mDiffTreeModel->modelIndices(index)) {
+      if (!indices.contains(file))
+        indices.append(file);
+    }
+  }
+  return indices;
 }
 
 /*!
@@ -419,8 +440,9 @@ bool DiffView::canFetchMore() {
 void DiffView::fetchMore(int fetchWidgets) {
   // Back out early if we're reentrant or lazy loading isn't triggered
   if (mFetching ||
-      (verticalScrollBar()->maximum() - verticalScrollBar()->value() >
-       height() / 2))
+      (fetchWidgets >= 0 &&
+       verticalScrollBar()->maximum() - verticalScrollBar()->value() >
+           height() / 2))
     return;
   QScopedValueRollback rollback(mFetching, true);
 
@@ -449,18 +471,7 @@ void DiffView::fetchMore(int fetchWidgets) {
   }
 
   if (fetchFiles) {
-    auto dtw = dynamic_cast<DoubleTreeWidget *>(mParent);
-    // QList<int> patchIndices =
-    // mDiffTreeModel->patchIndices(dtw->selectedIndex());
-    QList<QModelIndex> indexList = dtw->selectedIndices();
-    QList<QModelIndex> indices;
-    for (auto index : indexList) {
-      QList<QModelIndex> addList = mDiffTreeModel->modelIndices(index);
-      for (auto add : addList) {
-        if (!indices.contains(add))
-          indices.append(add);
-      }
-    }
+    QList<QModelIndex> indices = selectedFileIndices();
     int count = indices.count();
 
     for (int i = mFiles.count(); i < count && addedWidgets < fetchWidgets;
@@ -541,8 +552,14 @@ void DiffView::fetchMore(int fetchWidgets) {
 
 void DiffView::fetchAll(int index) {
   // Load all patches up to and including index.
-  while ((index < 0 || mFiles.size() <= index) && canFetchMore())
-    fetchMore();
+  while ((index < 0 || mFiles.size() <= index) && canFetchMore()) {
+    int files = mFiles.size();
+    int hunks = files ? mFiles.last()->hunks().size() : 0;
+    fetchMore(-1);
+    if (mFiles.size() == files &&
+        (!files || mFiles.last()->hunks().size() == hunks))
+      break;
+  }
 }
 
 void DiffView::indexChanged(const QStringList &paths) {

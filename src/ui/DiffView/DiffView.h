@@ -92,6 +92,7 @@ public:
   const QList<PluginRef> &plugins() const { return mPlugins; }
   const Account::CommitComments &comments() const { return mComments; }
 
+  void prepareSearch() override;
   QList<TextEditor *> editors() override;
   void ensureVisible(TextEditor *editor, int pos) override;
   /*!
@@ -132,6 +133,7 @@ protected:
 
 private:
   bool canFetchMore();
+  QList<QModelIndex> selectedFileIndices() const;
   void fetchMore(int fetchWidgets = 4);
   void fetchAll(int index = -1);
   void indexChanged(const QStringList &paths);

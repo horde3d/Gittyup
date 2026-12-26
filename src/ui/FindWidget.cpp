@@ -81,8 +81,10 @@ void FindWidget::SegmentedButton::Segment::paintEvent(QPaintEvent *event) {
   painter.drawPath(path);
 }
 
-FindWidget::FindWidget(EditorProvider *provider, QWidget *parent)
-    : QWidget(parent), mEditorProvider(provider) {
+FindWidget::FindWidget(EditorProvider *provider, QWidget *parent,
+                       bool searchFromStart)
+    : QWidget(parent), mEditorProvider(provider),
+      mSearchFromStart(searchFromStart) {
   QHBoxLayout *layout = new QHBoxLayout(this);
   layout->setContentsMargins(8, 4, 8, 4);
   layout->setSpacing(8);
@@ -146,9 +148,16 @@ void FindWidget::clearHighlights() {
 }
 
 void FindWidget::highlightAll() {
+  if (!sText.isEmpty())
+    mEditorProvider->prepareSearch();
   int matches = 0;
-  for (TextEditor *editor : mEditorProvider->editors())
+  for (TextEditor *editor : mEditorProvider->editors()) {
+    if (mSearchFromStart)
+      editor->setSelection(0, 0);
     matches += editor->highlightAll(sText);
+  }
+  if (mSearchFromStart)
+    reset();
 
   QString text;
   switch (matches) {
@@ -179,7 +188,12 @@ void FindWidget::find(Direction direction) {
 
   // Search through all editors until a match is found.
   // Then search the initial editor again from the beginning.
+  mEditorProvider->prepareSearch();
   QList<TextEditor *> editors = mEditorProvider->editors();
+  if (editors.isEmpty() || sText.isEmpty())
+    return;
+  if (mEditorIndex >= editors.size())
+    mEditorIndex = 0;
   for (int i = 0; i < editors.size() + 1; ++i) {
     TextEditor *editor = editors.at(mEditorIndex);
 

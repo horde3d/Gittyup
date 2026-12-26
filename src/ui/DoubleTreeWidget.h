@@ -21,6 +21,7 @@ class TreeView;
 class BlameEditor;
 class StatePushButton;
 class DiffView;
+class FindWidget;
 class QLabel;
 
 // button in treeview:
@@ -104,6 +105,7 @@ private:
    * Shows the diff of a file
    */
   DiffView *mDiffView{nullptr};
+  FindWidget *mDiffFind{nullptr};
 
   /*!
    * Shows BlameEditor or DiffView

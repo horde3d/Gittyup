@@ -18,6 +18,7 @@
 #include "Debug.h"
 #include "conf/Settings.h"
 #include "DiffView/DiffView.h"
+#include "FindWidget.h"
 #include "git/Index.h"
 #include "git/Config.h"
 
@@ -123,8 +124,16 @@ DoubleTreeWidget::DoubleTreeWidget(const git::Repository &repo, QWidget *parent)
   mFileView = new QStackedWidget(this);
   mEditor = new BlameEditor(repo, this);
   mDiffView = new DiffView(repo, this);
+  QWidget *diffPage = new QWidget(this);
+  QVBoxLayout *diffLayout = new QVBoxLayout(diffPage);
+  diffLayout->setContentsMargins(0, 0, 0, 0);
+  diffLayout->setSpacing(0);
+  mDiffFind = new FindWidget(mDiffView, diffPage, true);
+  mDiffFind->hide();
+  diffLayout->addWidget(mDiffFind);
+  diffLayout->addWidget(mDiffView);
   mFileView->addWidget(mEditor);
-  mFileView->addWidget(mDiffView);
+  mFileView->addWidget(diffPage);
 
   fileViewLayout->addLayout(buttonLayout);
   fileViewLayout->addWidget(mFileView);
@@ -392,6 +401,8 @@ void DoubleTreeWidget::setLoading() {
   // Clear the file list's rows, the diff view, and the blame editor, then
   // let the file list and the diff view paint their own spinner over the
   // now-empty content while we wait.
+  mDiffFind->hide();
+  mDiffFind->reset();
   mDiffTreeModel->setDiff(git::Diff());
 
   mEditor->clear();
@@ -423,6 +434,8 @@ void DoubleTreeWidget::setDiff(const git::Diff &diff, const QString &file,
   DebugRefresh("time: " << QDateTime::currentDateTime()
                         << "Counter: " << mSetDiffCounter);
 
+  mDiffFind->hide();
+  mDiffFind->reset();
   mDiff = diff;
 
   // Remember selection.
@@ -496,11 +509,26 @@ void DoubleTreeWidget::setDiff(const git::Diff &diff, const QString &file,
                                   << "Counter: " << mSetDiffCounter);
 }
 
-void DoubleTreeWidget::find() { mEditor->find(); }
+void DoubleTreeWidget::find() {
+  if (mFileView->currentIndex() == Blame)
+    mEditor->find();
+  else
+    mDiffFind->showAndSetFocus();
+}
 
-void DoubleTreeWidget::findNext() { mEditor->findNext(); }
+void DoubleTreeWidget::findNext() {
+  if (mFileView->currentIndex() == Blame)
+    mEditor->findNext();
+  else
+    mDiffFind->find();
+}
 
-void DoubleTreeWidget::findPrevious() { mEditor->findPrevious(); }
+void DoubleTreeWidget::findPrevious() {
+  if (mFileView->currentIndex() == Blame)
+    mEditor->findPrevious();
+  else
+    mDiffFind->find(FindWidget::Backward);
+}
 
 void DoubleTreeWidget::cancelBackgroundTasks() { mEditor->cancelBlame(); }
 
@@ -633,6 +661,8 @@ void DoubleTreeWidget::loadEditorContent(const QModelIndexList &indexes) {
 
   mEditor->load(name, blob, std::move(commit));
 
+  mDiffFind->hide();
+  mDiffFind->reset();
   mDiffView->enable(true);
   mDiffView->updateFiles();
 }
