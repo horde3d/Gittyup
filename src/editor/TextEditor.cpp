@@ -13,6 +13,7 @@
 #include "app/Application.h"
 #include "conf/Settings.h"
 #include <QFocusEvent>
+#include <QHash>
 #include <QMainWindow>
 #include <QScrollBar>
 #include <QStyle>
@@ -130,12 +131,6 @@ TextEditor::TextEditor(QWidget *parent) : ScintillaEdit(parent) {
   mTheirsColor = theme->diff(Theme::Diff::Theirs);
   mAdditionColor = theme->diff(Theme::Diff::Addition);
   mDeletionColor = theme->diff(Theme::Diff::Deletion);
-
-  // Load icons.
-  QStyle *style = this->style();
-  mNoteIcon = style->standardIcon(QStyle::SP_MessageBoxInformation);
-  mWarningIcon = style->standardIcon(QStyle::SP_MessageBoxWarning);
-  mErrorIcon = style->standardIcon(QStyle::SP_MessageBoxCritical);
 
   // Register the scintillua lexer library. This only needs to happen once
   // per process.
@@ -277,9 +272,9 @@ void TextEditor::applySettings() {
   markerSetBack(Deletion, ToScintillaColour(mDeletionColor));
 
   // Initialize error markers.
-  loadMarkerIcon(NoteMarker, mNoteIcon);
-  loadMarkerIcon(WarningMarker, mWarningIcon);
-  loadMarkerIcon(ErrorMarker, mErrorIcon);
+  loadMarkerIcon(NoteMarker, QStyle::SP_MessageBoxInformation);
+  loadMarkerIcon(WarningMarker, QStyle::SP_MessageBoxWarning);
+  loadMarkerIcon(ErrorMarker, QStyle::SP_MessageBoxCritical);
 
   loadMarkerPixmap(StagedMarker, mStagedIcon);
   loadMarkerPixmap(UnstagedMarker, mUnStagedIcon);
@@ -470,6 +465,17 @@ int TextEditor::highlightAll(const QString &text) {
   }
 
   return matches;
+}
+
+void TextEditor::setCurrentMatch(int pos, int len) {
+  setIndicatorCurrent(FindCurrent);
+  indicatorClearRange(0, length());
+  if (pos < 0)
+    return;
+
+  setSel(pos, pos + len);
+  indicatorFillRange(pos, len);
+  scrollCaret();
 }
 
 int TextEditor::find(const QString &text, bool forward, bool indicator) {
@@ -721,7 +727,7 @@ void TextEditor::loadMarkerPixmap(Marker marker, const QPixmap &pixmap) {
   markerDefineImage(marker, scaledPixmap.toImage());
 }
 
-void TextEditor::loadMarkerIcon(Marker marker, const QIcon &icon) {
+void TextEditor::loadMarkerIcon(Marker marker, QStyle::StandardPixmap icon) {
   qreal dpr = 1.0;
   if (QWidget *window = this->window()) {
     if (QWindow *handle = window->windowHandle())
@@ -729,13 +735,22 @@ void TextEditor::loadMarkerIcon(Marker marker, const QIcon &icon) {
   }
 
   qreal height = textHeight(0);
-  qreal scaled = height * dpr;
 
-  QPixmap pixmap = icon.pixmap(height, height);
-  pixmap.setDevicePixelRatio(dpr);
-  QPixmap scaledPixmap = pixmap.scaled(scaled, scaled, Qt::KeepAspectRatio,
-                                       Qt::SmoothTransformation);
-  markerDefineImage(marker, scaledPixmap.toImage());
+  // QIcon::pixmap() keeps the images it loads, which adds up because every
+  // editor needs them, so each marker image is only created once.
+  static QHash<QString, QImage> images;
+  QString key = QString("%1:%2:%3").arg(marker).arg(height).arg(dpr);
+  auto it = images.constFind(key);
+  if (it == images.constEnd()) {
+    qreal scaled = height * dpr;
+    QPixmap pixmap = style()->standardIcon(icon).pixmap(height, height);
+    pixmap.setDevicePixelRatio(dpr);
+    QPixmap scaledPixmap = pixmap.scaled(scaled, scaled, Qt::KeepAspectRatio,
+                                         Qt::SmoothTransformation);
+    it = images.insert(key, scaledPixmap.toImage());
+  }
+
+  markerDefineImage(marker, it.value());
 }
 
 void TextEditor::keyPressEvent(QKeyEvent *ke) {

@@ -23,6 +23,7 @@
 #include <ScintillaEdit.h>
 #include <ScintillaQt.h>
 #include <Platform.h>
+#include <QStyle>
 
 class TextEditor : public ScintillaEdit {
   Q_OBJECT
@@ -115,6 +116,8 @@ public:
 
   void clearHighlights();
   int highlightAll(const QString &text);
+  // Selects and marks the match at pos, or only clears the mark if pos < 0.
+  void setCurrentMatch(int pos, int len);
   int find(const QString &text, bool forward = true, bool indicator = true);
 
   QList<Diagnostic> diagnostics(int line);
@@ -182,7 +185,7 @@ protected:
 
 private:
   int diagnosticMarker(int line);
-  void loadMarkerIcon(Marker marker, const QIcon &icon);
+  void loadMarkerIcon(Marker marker, QStyle::StandardPixmap icon);
   void loadMarkerPixmap(Marker marker, const QPixmap &pixmap);
   void AddToPopUp(const QString &label, MenuAction cmd = None,
                   bool enabled = true);
@@ -206,9 +209,6 @@ private:
   QColor mAdditionColor;
   QColor mDeletionColor;
 
-  QIcon mNoteIcon;
-  QIcon mWarningIcon;
-  QIcon mErrorIcon;
   QPixmap mStagedIcon;
   QPixmap mUnStagedIcon;
 
