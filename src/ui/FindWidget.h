@@ -19,9 +19,16 @@ class QLineEdit;
 
 class EditorProvider {
 public:
-  virtual void prepareSearch() {}
   virtual QList<TextEditor *> editors() = 0;
   virtual void ensureVisible(TextEditor *editor, int pos) = 0;
+
+  // Providers that can search their content without loading all of their
+  // editors return true and implement the functions below.
+  virtual bool hasOwnSearch() const { return false; }
+  virtual int searchAll(const QString &text) { return 0; }
+  virtual void searchNext(const QString &text, bool forward, bool advance,
+                          bool indicator) {}
+  virtual void clearSearch() {}
 };
 
 class FindWidget : public QWidget {
@@ -32,8 +39,7 @@ public:
   // advance if the current selection already matches the search term.
   enum Direction { Backward, Forward, Advance };
 
-  FindWidget(EditorProvider *provider, QWidget *parent = nullptr,
-             bool searchFromStart = false);
+  FindWidget(EditorProvider *provider, QWidget *parent = nullptr);
 
   void reset();
 
@@ -42,6 +48,8 @@ public:
 
   void clearHighlights();
   void highlightAll();
+  // Updates the displayed number of matches.
+  void setMatchCount(int matches);
   void find(Direction direction = Advance);
 
   void showAndSetFocus();
@@ -79,7 +87,6 @@ private:
 
   int mEditorIndex = 0;
   EditorProvider *mEditorProvider;
-  bool mSearchFromStart;
 
   QLabel *mHits;
   QLineEdit *mField;

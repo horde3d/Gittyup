@@ -77,7 +77,17 @@ public:
              const git::Patch &staged, int index, bool lfs, bool submodule,
              QWidget *parent = nullptr);
   _HunkWidget::Header *header() const;
+  /*!
+   * The editor is created on demand, normally when the hunk is first painted.
+   * Calling this creates it if it doesn't exist yet.
+   */
   TextEditor *editor(bool ensureLoaded = true);
+  bool hasEditor() const { return mEditor != nullptr; }
+  /*!
+   * Replaces the editor with a placeholder of the same height to free its
+   * memory. Returns false if the editor is in use.
+   */
+  bool releaseEditor();
   void invalidate();
   /*!
    * Return hunk retrieved from the editor with removed discard lines
@@ -136,6 +146,7 @@ signals:
    */
   void stageStateChanged(git::Index::StagedState state);
   void discardSignal();
+  void diagnosticAdded(int line, const TextEditor::Diagnostic &diag);
 
 protected:
   void paintEvent(QPaintEvent *event);
@@ -159,6 +170,8 @@ private slots:
   void marginClicked(int pos, Scintilla::KeyMod modifier, int margin);
 
 private:
+  void ensureEditor();
+  void createPlaceholder(int height);
   void createMarkersAndLineNumbers(const Line &line, int lidx,
                                    Account::FileComments &comments,
                                    int width) const;
@@ -188,7 +201,11 @@ private:
   bool mLfs;
 
   _HunkWidget::Header *mHeader;
-  TextEditor *mEditor;
+  TextEditor *mEditor{nullptr};
+  // Takes the editor's place until the editor is created.
+  QWidget *mPlaceholder{nullptr};
+  bool mEditorPending{false};
+  bool mStatusDiff{false};
   bool mLoaded{false};
   bool mLoading{false}; // during execution of the load() method
   bool mStagedStateLoaded{false};

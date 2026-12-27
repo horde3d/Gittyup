@@ -5,7 +5,7 @@
 
 EditButton::EditButton(const git::Patch &patch, int index, bool binary,
                        bool lfs, QWidget *parent)
-    : Button(parent) {
+    : Button(parent), mPatch(patch), mIndex(index) {
   setObjectName("EditButton");
 
   // Add edit button menu.
@@ -17,68 +17,55 @@ EditButton::EditButton(const git::Patch &patch, int index, bool binary,
 
   setPopupMode(QToolButton::InstantPopup);
 
-  // Update button actions.
-  updatePatch(patch, index, true);
+  connect(menu, &QMenu::aboutToShow, this, &EditButton::updateActions);
+  connect(mEditWorkingCopyAction, &QAction::triggered, this, [this] {
+    if (RepoView *view = RepoView::parentView(this))
+      view->edit(mPatch.name(), line(git::Diff::NewFile));
+  });
+  connect(mEditNewRevisionAction, &QAction::triggered, this,
+          [this] { openRevision(git::Diff::NewFile); });
+  connect(mEditOldRevisionAction, &QAction::triggered, this,
+          [this] { openRevision(git::Diff::OldFile); });
 
   // Enable edit button.
   setVisible(!binary && !lfs);
 }
 
-void EditButton::updatePatch(const git::Patch &patch, int index, bool init) {
-  if ((!isEnabled() || !isVisible()) && !init)
+void EditButton::updatePatch(const git::Patch &patch, int index) {
+  mPatch = patch;
+  mIndex = index;
+}
+
+int EditButton::line(git::Diff::File file) const {
+  // Starting line number of the hunk.
+  if (mIndex < 0 || mPatch.lineCount(mIndex) <= 0)
+    return -1;
+
+  return mPatch.lineNumber(mIndex, 0, file);
+}
+
+void EditButton::updateActions() {
+  mEditWorkingCopyAction->setVisible(
+      mPatch.repo().workdir().exists(mPatch.name()));
+  mEditNewRevisionAction->setVisible(mPatch.blob(git::Diff::NewFile).isValid());
+  mEditOldRevisionAction->setVisible(mPatch.blob(git::Diff::OldFile).isValid());
+}
+
+void EditButton::openRevision(git::Diff::File file) {
+  RepoView *view = RepoView::parentView(this);
+  git::Blob blob = mPatch.blob(file);
+  if (!view || !blob.isValid())
     return;
 
-  RepoView *view = RepoView::parentView(this);
-  QString name = patch.name();
-
-  // Calculate starting line numbers.
-  int oldLine = -1;
-  int newLine = -1;
-  if (index >= 0 && patch.lineCount(index) > 0) {
-    oldLine = patch.lineNumber(index, 0, git::Diff::OldFile);
-    newLine = patch.lineNumber(index, 0, git::Diff::NewFile);
+  QList<git::Commit> commits = view->commits();
+  git::Commit commit = !commits.isEmpty() ? commits.first() : git::Commit();
+  if (file == git::Diff::OldFile && commit.isValid()) {
+    QList<git::Commit> parents = commit.parents();
+    if (!parents.isEmpty())
+      commit = parents.first();
   }
 
-  // Working copy action.
-  mEditWorkingCopyAction->disconnect();
-  if (patch.repo().workdir().exists(name)) {
-    mEditWorkingCopyAction->setVisible(true);
-    connect(mEditWorkingCopyAction, &QAction::triggered, this,
-            [view, name, newLine] { view->edit(name, newLine); });
-  } else
-    mEditWorkingCopyAction->setVisible(false);
-
-  // Revision edit actions.
-  QList<git::Commit> commits = view ? view->commits() : QList<git::Commit>();
-  git::Commit commit = !commits.isEmpty() ? commits.first() : git::Commit();
-  git::Blob newBlob = patch.blob(git::Diff::NewFile);
-  git::Blob oldBlob = patch.blob(git::Diff::OldFile);
-
-  mEditNewRevisionAction->disconnect();
-  if (newBlob.isValid()) {
-    mEditNewRevisionAction->setVisible(true);
-    connect(mEditNewRevisionAction, &QAction::triggered, this,
-            [view, name, newLine, newBlob, commit] {
-              view->openEditor(name, newLine, newBlob, commit);
-            });
-  } else
-    mEditNewRevisionAction->setVisible(false);
-
-  mEditOldRevisionAction->disconnect();
-  if (oldBlob.isValid()) {
-    mEditOldRevisionAction->setVisible(true);
-    if (commit.isValid()) {
-      QList<git::Commit> parents = commit.parents();
-      if (!parents.isEmpty())
-        commit = parents.first();
-    }
-
-    connect(mEditOldRevisionAction, &QAction::triggered, this,
-            [view, name, oldLine, oldBlob, commit] {
-              view->openEditor(name, oldLine, oldBlob, commit);
-            });
-  } else
-    mEditOldRevisionAction->setVisible(false);
+  view->openEditor(mPatch.name(), line(file), blob, commit);
 }
 
 void EditButton::paintEvent(QPaintEvent *event) {

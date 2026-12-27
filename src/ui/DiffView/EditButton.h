@@ -12,12 +12,21 @@ public:
   EditButton(const git::Patch &patch, int index, bool binary, bool lfs,
              QWidget *parent = nullptr);
 
-  void updatePatch(const git::Patch &patch, int index, bool init = false);
+  void updatePatch(const git::Patch &patch, int index);
 
 protected:
   void paintEvent(QPaintEvent *event) override;
 
 private:
+  // The revisions are only looked up when they're needed, because a blob holds
+  // the whole file and there is a button for every hunk.
+  void updateActions();
+  void openRevision(git::Diff::File file);
+  int line(git::Diff::File file) const;
+
+  git::Patch mPatch;
+  int mIndex;
+
   QAction *mEditWorkingCopyAction;
   QAction *mEditNewRevisionAction;
   QAction *mEditOldRevisionAction;

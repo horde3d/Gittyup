@@ -1,5 +1,6 @@
 
 #include "FileWidget.h"
+#include "DiffView.h"
 #include "DisclosureButton.h"
 #include "EditButton.h"
 #include "DiscardButton.h"
@@ -367,6 +368,8 @@ FileWidget::FileWidget(DiffView *view, const git::Diff &diff,
   }
 
   bool lfs = patch.isLfsPointer();
+  mSearchable =
+      !binary && !lfs && !(patch.isUntracked() && QFileInfo(path).isDir());
   mHeader =
       new _FileWidget::Header(diff, patch, binary, lfs, submodule, parent);
   mHeader->setStageState(stageState);
@@ -420,6 +423,15 @@ FileWidget::FileWidget(DiffView *view, const git::Diff &diff,
 
   mHunkLayout = new QVBoxLayout();
   layout->addLayout(mHunkLayout);
+
+  // Reserves the height of the hunks that aren't created yet, so that the
+  // size of the file doesn't change much while they are created.
+  mUnfetched = new QWidget(this);
+  mUnfetched->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+  mUnfetched->setFixedHeight(0);
+  mUnfetched->hide();
+  layout->addWidget(mUnfetched);
+
   layout->addSpacerItem(new QSpacerItem(
       0, 0, QSizePolicy::Expanding,
       QSizePolicy::Expanding)); // so the hunkwidget is always starting from top
@@ -600,6 +612,10 @@ void FileWidget::updatePatch(const git::Patch &patch, const git::Patch &staged,
       mHunkLayout->addWidget(hunk);
     }
   } else {
+    mUnfetchedLines = 0;
+    for (int hidx = 0; hidx < patch.count(); ++hidx)
+      mUnfetchedLines += patch.lineCount(hidx);
+
     if (canFetchMore())
       fetchMore();
   }
@@ -661,16 +677,47 @@ QWidget *FileWidget::addLargeDiffNotice(qint64 size, qint64 changedLines,
 
   QPushButton *loadButton = new QPushButton(tr("Load Diff"), notice);
   layout->addWidget(loadButton);
+  mLoadButton = loadButton;
 
   connect(loadButton, &QPushButton::clicked,
           [this, notice, patch, staged, name, path, submodule] {
             mShowDiff = true;
+            mLoadButton = nullptr;
             mHunkLayout->removeWidget(notice);
             notice->deleteLater();
             updatePatch(patch, staged, name, path, submodule);
+            emit diffLoaded();
           });
 
   return notice;
+}
+
+void FileWidget::loadLargeDiff() {
+  if (mLoadButton)
+    mLoadButton->click();
+}
+
+QRect FileWidget::unfetchedRect() const {
+  return mUnfetched && !mUnfetched->isHidden() ? mUnfetched->geometry()
+                                               : QRect();
+}
+
+void FileWidget::updateUnfetched() {
+  int remaining = mShowDiff ? mPatch.count() - mHunks.count() : 0;
+  if (!mUnfetched || !mView || mHunks.isEmpty() || remaining <= 0) {
+    if (mUnfetched)
+      mUnfetched->hide();
+    return;
+  }
+
+  // Estimate the hunks like their placeholders, from their number of lines.
+  qint64 header =
+      mHunks.first()->header()->sizeHint().height() + mHunkLayout->spacing();
+  qint64 base = mView->placeholderHeight(0);
+  qint64 line = mView->placeholderHeight(1) - base;
+  qint64 height = remaining * (header + base) + mUnfetchedLines * line;
+  mUnfetched->setFixedHeight(qMin<qint64>(height, QWIDGETSIZE_MAX));
+  mUnfetched->show();
 }
 
 HunkWidget *FileWidget::addHunk(const git::Diff &diff, const git::Patch &patch,
@@ -678,16 +725,18 @@ HunkWidget *FileWidget::addHunk(const git::Diff &diff, const git::Patch &patch,
                                 bool submodule) {
   HunkWidget *hunk =
       new HunkWidget(mView, diff, patch, staged, index, lfs, submodule, this);
+  // Hidden widgets take no space, and layouts only show them later. The space
+  // reserved for the hunk is freed right away, so it must take its place now.
+  hunk->show();
 
   connect(hunk, &HunkWidget::stageStateChanged,
           [this, hunk](git::Index::StagedState state) {
             this->stageHunks(hunk, state, false);
           });
   connect(hunk, &HunkWidget::discardSignal, this, &FileWidget::discardHunk);
-  TextEditor *editor = hunk->editor(false);
 
   // Respond to editor diagnostic signal.
-  connect(editor, &TextEditor::diagnosticAdded,
+  connect(hunk, &HunkWidget::diagnosticAdded,
           [this](int line, const TextEditor::Diagnostic &diag) {
             emit diagnosticAdded(diag.kind);
           });
@@ -840,16 +889,29 @@ int FileWidget::fetchMore(int count) {
   for (int i = hunksCount; i < patchCount && i < (hunksCount + count); ++i) {
     HunkWidget *hunk = addHunk(mDiff, mPatch, mStaged, i, lfs, submodule);
     mHunkLayout->addWidget(hunk);
+    mUnfetchedLines -= mPatch.lineCount(i);
     counter++;
   }
+
+  updateUnfetched();
   return counter;
 }
 
 void FileWidget::fetchAll(int index) {
   // Load all patches up to and including index.
-  int hunksCount = mHunks.count();
-  while ((index < 0 || hunksCount <= index) && canFetchMore())
+  while ((index < 0 || mHunks.count() <= index) && canFetchMore())
     fetchMore();
+}
+
+bool FileWidget::isTooLargeToAutoLoad(const git::Patch &patch,
+                                      const QString &path) {
+  if (patch.isUntracked())
+    return static_cast<std::size_t>(QFileInfo(path).size()) >
+           kMaxAutoLoadDiffSize;
+
+  git::Patch::LineStats lineStats = patch.lineStats();
+  return static_cast<std::size_t>(lineStats.additions + lineStats.deletions) >
+         kMaxAutoLoadDiffLines;
 }
 
 void FileWidget::discard() {

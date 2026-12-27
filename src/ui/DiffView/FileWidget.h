@@ -12,6 +12,7 @@
 #include "git/Patch.h"
 
 class QCheckBox;
+class QPushButton;
 class QToolButton;
 class QVBoxLayout;
 
@@ -116,6 +117,28 @@ public:
   int fetchMore(int count = 4);
   void fetchAll(int index);
 
+  /*!
+   * Whether the hunks show the file's text, i.e. it's not binary, an LFS
+   * pointer, or a large diff that hasn't been loaded.
+   */
+  bool hasSearchableText() const { return mSearchable && mShowDiff; }
+  static bool isTooLargeToAutoLoad(const git::Patch &patch,
+                                   const QString &path);
+
+  // Loads a diff that is hidden because it's large, like "Load Diff" does.
+  void loadLargeDiff();
+
+  /*!
+   * The area reserved for the hunks that aren't created yet, relative to the
+   * file. Null if all hunks exist.
+   */
+  QRect unfetchedRect() const;
+
+  // A conflict resolution was chosen for the whole file but not saved yet.
+  bool hasUnsavedResolution() const {
+    return mHeader->resolution() != git::Patch::ConflictResolution::Unresolved;
+  }
+
   void setStageState(git::Index::StagedState state);
   QModelIndex modelIndex();
 
@@ -140,9 +163,12 @@ signals:
   void diagnosticAdded(TextEditor::DiagnosticKind kind);
   void stageStateChanged(const QModelIndex &idx, git::Index::StagedState state);
   void discarded(const QModelIndex &idx);
+  // Emitted when a large diff is loaded on request.
+  void diffLoaded();
 
 private:
   void discard();
+  void updateUnfetched();
 
   DiffView *mView{nullptr};
 
@@ -161,6 +187,12 @@ private:
   /// @brief Bool indicating if we actually want to load this diff
   /// Sometimes we want to hide large diffs
   bool mShowDiff{true};
+  bool mSearchable{false};
+
+  QWidget *mUnfetched{nullptr};
+  // Number of lines of the hunks that aren't created yet.
+  qint64 mUnfetchedLines{0};
+  QPushButton *mLoadButton{nullptr};
 };
 
 #endif // FILEWIDGET_H

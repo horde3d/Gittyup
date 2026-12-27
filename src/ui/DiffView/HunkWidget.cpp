@@ -23,9 +23,11 @@
 #include <QSaveFile>
 #include <QToolButton>
 #include <QAbstractItemView>
+#include <QApplication>
 #include <QTableWidget>
 #include <QShortcut>
 #include <QHeaderView>
+#include <QTimer>
 
 namespace {
 
@@ -204,42 +206,14 @@ HunkWidget::HunkWidget(DiffView *view, const git::Diff &diff,
   layout->addWidget(mHeader);
   connect(mHeader, &_HunkWidget::Header::discard, this, &HunkWidget::discard);
 
-  mEditor = new HunkTextEditor(this);
-  mEditor->setLexer(patch.name());
-  mEditor->setCaretStyle(CARETSTYLE_INVISIBLE);
-  mEditor->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-  if (index >= 0)
-    mEditor->setLineCount(patch.lineCount(index));
-  mEditor->setStatusDiff(diff.isStatusDiff());
+  mStatusDiff = diff.isStatusDiff();
 
-  connect(mEditor, &TextEditor::updateUi, MenuBar::instance(this),
-          &MenuBar::updateCutCopyPaste);
-  connect(mEditor, &TextEditor::stageSelectedSignal, this,
-          &HunkWidget::stageSelected);
-  connect(mEditor, &TextEditor::unstageSelectedSignal, this,
-          &HunkWidget::unstageSelected);
-  connect(mEditor, &TextEditor::discardSelectedSignal, this,
-          &HunkWidget::discardDialog);
-  connect(mEditor, &TextEditor::marginClicked, this,
-          &HunkWidget::marginClicked);
-
-  // Ensure that text margin reacts to settings changes.
-  connect(mEditor, &TextEditor::settingsChanged, [this] {
-    int width = mEditor->textWidth(STYLE_LINENUMBER, mEditor->marginText(0));
-    mEditor->setMarginWidthN(TextEditor::LineNumbers, width);
-  });
-
-  // Darken background when find highlight is active.
-  connect(mEditor, &TextEditor::highlightActivated, this,
-          &HunkWidget::setDisabled);
-
-  // Disable vertical resize.
-  mEditor->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
-
-  layout->addWidget(mEditor);
-  if (disclosure)
-    connect(mHeader->button(), &DisclosureButton::toggled, mEditor,
-            &TextEditor::setVisible);
+  // Creating an editor for every hunk is expensive for large diffs, so a
+  // placeholder of similar height reserves the space until it is painted.
+  createPlaceholder(
+      view ? view->placeholderHeight(index >= 0 ? patch.lineCount(index) : 1)
+           : 0);
+  layout->addWidget(mPlaceholder);
   connect(mHeader, &_HunkWidget::Header::stageStateChanged, this,
           &HunkWidget::headerCheckStateChanged);
 
@@ -301,7 +275,7 @@ HunkWidget::HunkWidget(DiffView *view, const git::Diff &diff,
 
   if (QToolButton *ours = mHeader->oursButton()) {
     connect(ours, &QToolButton::clicked, [this] {
-      mEditor->markerDeleteAll(TextEditor::Theirs);
+      editor()->markerDeleteAll(TextEditor::Theirs);
       chooseLines(TextEditor::Ours);
       mPatch.setConflictResolution(mIndex, git::Patch::Ours);
     });
@@ -309,14 +283,105 @@ HunkWidget::HunkWidget(DiffView *view, const git::Diff &diff,
 
   if (QToolButton *theirs = mHeader->theirsButton()) {
     connect(theirs, &QToolButton::clicked, [this] {
-      mEditor->markerDeleteAll(TextEditor::Ours);
+      editor()->markerDeleteAll(TextEditor::Ours);
       chooseLines(TextEditor::Theirs);
       mPatch.setConflictResolution(mIndex, git::Patch::Theirs);
     });
   }
+}
+
+void HunkWidget::createPlaceholder(int height) {
+  mPlaceholder = new QWidget(this);
+  mPlaceholder->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+  mPlaceholder->setFixedHeight(height);
+  if (disclosure) {
+    connect(mHeader->button(), &DisclosureButton::toggled, mPlaceholder,
+            &QWidget::setVisible);
+    mPlaceholder->setVisible(mHeader->button()->isChecked());
+  }
+}
+
+bool HunkWidget::releaseEditor() {
+  // Keep editors that the user interacts with, e.g. through a context menu or
+  // the diagnostics popup.
+  if (!mEditor || mLoading || mEditor->hasFocus() ||
+      QApplication::activePopupWidget())
+    return false;
+
+  int height =
+      mEditor->height() > 0 ? mEditor->height() : mEditor->sizeHint().height();
+  createPlaceholder(height);
+  delete layout()->replaceWidget(mEditor, mPlaceholder);
+  if (!disclosure)
+    mPlaceholder->show();
+
+  // Everything the editor showed is restored from the patches when it is
+  // created again, including the staged lines and conflict resolutions.
+  mEditor->hide();
+  mEditor->deleteLater();
+  mEditor = nullptr;
+  mLoaded = false;
+
+  // Undo the dimming of an active search. It's applied again on load.
+  setDisabled(false);
+  return true;
+}
+
+void HunkWidget::ensureEditor() {
+  if (mEditor)
+    return;
+
+  mEditor = new HunkTextEditor(this);
+  mEditor->setLexer(mPatch.name());
+  mEditor->setCaretStyle(CARETSTYLE_INVISIBLE);
+  mEditor->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+  if (mIndex >= 0)
+    mEditor->setLineCount(mPatch.lineCount(mIndex));
+  mEditor->setStatusDiff(mStatusDiff);
+
+  connect(mEditor, &TextEditor::updateUi, MenuBar::instance(this),
+          &MenuBar::updateCutCopyPaste);
+  connect(mEditor, &TextEditor::stageSelectedSignal, this,
+          &HunkWidget::stageSelected);
+  connect(mEditor, &TextEditor::unstageSelectedSignal, this,
+          &HunkWidget::unstageSelected);
+  connect(mEditor, &TextEditor::discardSelectedSignal, this,
+          &HunkWidget::discardDialog);
+  connect(mEditor, &TextEditor::marginClicked, this,
+          &HunkWidget::marginClicked);
+  connect(mEditor, &TextEditor::diagnosticAdded, this,
+          &HunkWidget::diagnosticAdded);
+
+  // Ensure that text margin reacts to settings changes.
+  connect(mEditor, &TextEditor::settingsChanged, [this] {
+    int width = mEditor->textWidth(STYLE_LINENUMBER, mEditor->marginText(0));
+    mEditor->setMarginWidthN(TextEditor::LineNumbers, width);
+  });
+
+  // Darken background when find highlight is active.
+  connect(mEditor, &TextEditor::highlightActivated, this,
+          &HunkWidget::setDisabled);
+
+  // Disable vertical resize.
+  mEditor->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+
+  delete layout()->replaceWidget(mPlaceholder, mEditor);
+  delete mPlaceholder;
+  mPlaceholder = nullptr;
+
+  if (disclosure) {
+    connect(mHeader->button(), &DisclosureButton::toggled, mEditor,
+            &TextEditor::setVisible);
+    mEditor->setVisible(mHeader->button()->isChecked());
+  } else {
+    mEditor->show();
+  }
+
+  if (mView)
+    mView->scheduleEditorRelease();
 
   // Hook up error margin click.
-  bool status = diff.isStatusDiff();
+  bool status = mStatusDiff;
   connect(
       mEditor, &TextEditor::marginClicked,
       [this, status](int pos, Scintilla::KeyMod modifier, int margin) {
@@ -461,20 +526,34 @@ HunkWidget::HunkWidget(DiffView *view, const git::Diff &diff,
 _HunkWidget::Header *HunkWidget::header() const { return mHeader; }
 
 TextEditor *HunkWidget::editor(bool ensureLoaded) {
+  ensureEditor();
   if (ensureLoaded)
     load(mStaged);
   return mEditor;
 }
 
 void HunkWidget::invalidate() {
+  mLoaded = false;
+  if (!mEditor)
+    return;
+
   mEditor->setReadOnly(false);
   mEditor->clearAll();
-  mLoaded = false;
   update();
 }
 
 void HunkWidget::paintEvent(QPaintEvent *event) {
-  load(mStaged);
+  if (mEditor) {
+    load(mStaged);
+  } else if (!mEditorPending) {
+    // Don't change the widget hierarchy while painting.
+    mEditorPending = true;
+    QTimer::singleShot(0, this, [this] {
+      mEditorPending = false;
+      editor();
+    });
+  }
+
   QFrame::paintEvent(event);
 }
 
@@ -538,6 +617,8 @@ void HunkWidget::discardDialog(int startLine, int end) {
 }
 
 void HunkWidget::discardSelected(int startLine, int end) {
+  // The editor may have been released while the dialog was open.
+  editor();
   for (int i = startLine; i < end; i++) {
     int mask = mEditor->markerGet(i);
     if (mask &
@@ -557,6 +638,9 @@ void HunkWidget::headerCheckStateChanged(int state) {
   else
     stageState = git::Index::StagedState::Unstaged;
 
+  // The line markers are updated below, so they must exist.
+  editor();
+
   // must be done, because the stage state of the hole file is calculated
   // from the staged lines in the editor
   setStageState(stageState);
@@ -571,7 +655,9 @@ void HunkWidget::setStageState(git::Index::StagedState state) {
     mHeader->setCheckState(state);
     // update the line markers
     bool staged = state == git::Index::StagedState::Staged ? true : false;
-    int lineCount = mEditor->lineCount();
+    // Without an editor there are no markers yet. They are created from the
+    // staged patch when the editor is loaded.
+    int lineCount = mEditor ? mEditor->lineCount() : 0;
     for (int i = 0; i < lineCount; i++) {
       int mask = mEditor->markerGet(i);
       // if a line was not added or deleted, it cannot be staged so ignore all
@@ -593,7 +679,7 @@ void HunkWidget::setStaged(bool staged) {
 }
 
 void HunkWidget::discard() {
-  int count = mEditor->lineCount();
+  int count = editor()->lineCount();
   discardDialog(0, count);
 }
 
@@ -678,9 +764,19 @@ QByteArray HunkWidget::tokenBuffer(const QList<HunkWidget::Token> &tokens) {
   return list.join('\n');
 }
 
-void HunkWidget::load() { load(mStaged, true); }
+void HunkWidget::load() {
+  ensureEditor();
+  load(mStaged, true);
+}
 
 void HunkWidget::load(git::Patch &staged, bool force) {
+  if (!mEditor) {
+    // Loaded once the editor is created.
+    mStaged = staged;
+    mLoaded = false;
+    return;
+  }
+
   if (!force && mLoaded)
     return;
 
@@ -709,6 +805,7 @@ void HunkWidget::load(git::Patch &staged, bool force) {
 
     // Disallow editing.
     mEditor->setReadOnly(true);
+    mView->applySearchHighlight(mEditor);
 
     return;
   }
@@ -816,6 +913,7 @@ void HunkWidget::load(git::Patch &staged, bool force) {
 
   mLoading = false;
   mHeader->setCheckState(stageState());
+  mView->applySearchHighlight(mEditor);
 }
 
 void HunkWidget::setEditorLineInfos(QList<Line> &lines,
@@ -1200,7 +1298,7 @@ QByteArray HunkWidget::hunk() const {
 
 QByteArray HunkWidget::apply() {
 
-  load(mStaged);
+  editor();
   QByteArray ar;
   int lineCount = mEditor->lineCount();
   for (int i = 0; i < lineCount; i++) {
@@ -1233,6 +1331,9 @@ QByteArray HunkWidget::apply() {
 git::Index::StagedState HunkWidget::stageState() {
   if (mStagedStateLoaded)
     return mStagedStage;
+
+  // The state is derived from the line markers.
+  editor();
 
   int lineCount = mEditor->lineCount();
   int staged = 0;

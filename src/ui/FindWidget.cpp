@@ -81,10 +81,8 @@ void FindWidget::SegmentedButton::Segment::paintEvent(QPaintEvent *event) {
   painter.drawPath(path);
 }
 
-FindWidget::FindWidget(EditorProvider *provider, QWidget *parent,
-                       bool searchFromStart)
-    : QWidget(parent), mEditorProvider(provider),
-      mSearchFromStart(searchFromStart) {
+FindWidget::FindWidget(EditorProvider *provider, QWidget *parent)
+    : QWidget(parent), mEditorProvider(provider) {
   QHBoxLayout *layout = new QHBoxLayout(this);
   layout->setContentsMargins(8, 4, 8, 4);
   layout->setSpacing(8);
@@ -143,22 +141,32 @@ FindWidget::FindWidget(EditorProvider *provider, QWidget *parent,
 void FindWidget::reset() { mEditorIndex = 0; }
 
 void FindWidget::clearHighlights() {
+  if (mEditorProvider->hasOwnSearch()) {
+    mEditorProvider->clearSearch();
+    return;
+  }
+
   for (TextEditor *editor : mEditorProvider->editors())
     editor->clearHighlights();
 }
 
 void FindWidget::highlightAll() {
-  if (!sText.isEmpty())
-    mEditorProvider->prepareSearch();
   int matches = 0;
-  for (TextEditor *editor : mEditorProvider->editors()) {
-    if (mSearchFromStart)
-      editor->setSelection(0, 0);
-    matches += editor->highlightAll(sText);
+  if (mEditorProvider->hasOwnSearch()) {
+    matches = mEditorProvider->searchAll(sText);
+  } else {
+    for (TextEditor *editor : mEditorProvider->editors())
+      matches += editor->highlightAll(sText);
   }
-  if (mSearchFromStart)
-    reset();
 
+  setMatchCount(matches);
+
+  // Go to the first match.
+  if (matches)
+    find(Forward);
+}
+
+void FindWidget::setMatchCount(int matches) {
   QString text;
   switch (matches) {
     case 0:
@@ -177,18 +185,19 @@ void FindWidget::highlightAll() {
   mHits->setText(text);
   mHits->setVisible(!sText.isEmpty());
   mButtons->setEnabled(matches);
-
-  // Go to the first match.
-  if (matches)
-    find(Forward);
 }
 
 void FindWidget::find(Direction direction) {
   bool forward = (direction != Backward);
 
+  if (mEditorProvider->hasOwnSearch()) {
+    mEditorProvider->searchNext(sText, forward, direction == Advance,
+                                isVisible());
+    return;
+  }
+
   // Search through all editors until a match is found.
   // Then search the initial editor again from the beginning.
-  mEditorProvider->prepareSearch();
   QList<TextEditor *> editors = mEditorProvider->editors();
   if (editors.isEmpty() || sText.isEmpty())
     return;

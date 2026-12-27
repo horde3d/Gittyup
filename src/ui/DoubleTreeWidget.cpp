@@ -128,7 +128,9 @@ DoubleTreeWidget::DoubleTreeWidget(const git::Repository &repo, QWidget *parent)
   QVBoxLayout *diffLayout = new QVBoxLayout(diffPage);
   diffLayout->setContentsMargins(0, 0, 0, 0);
   diffLayout->setSpacing(0);
-  mDiffFind = new FindWidget(mDiffView, diffPage, true);
+  mDiffFind = new FindWidget(mDiffView, diffPage);
+  connect(mDiffView, &DiffView::searchMatchesChanged, mDiffFind,
+          &FindWidget::setMatchCount);
   mDiffFind->hide();
   diffLayout->addWidget(mDiffFind);
   diffLayout->addWidget(mDiffView);

@@ -9,6 +9,7 @@
 
 #include "DiffView.h"
 #include "HunkWidget.h"
+#include "HunkTextEditor.h"
 #include "FileWidget.h"
 #include "ui/RepoView.h"
 #include "DisclosureButton.h"
@@ -17,13 +18,19 @@
 #include "ui/DoubleTreeWidget.h"
 #include "ui/HotkeyManager.h"
 #include "ui/ProgressIndicator.h"
+#include "conf/Constants.h"
+#include "git/Blob.h"
 #include "git/Tree.h"
+#include <QApplication>
+#include <QCoreApplication>
+#include <QFileInfo>
 #include <QPainter>
 #include <QScrollBar>
 #include <QPushButton>
 #include <QMimeData>
 #include <QPointer>
 #include <QScopedValueRollback>
+#include <QSet>
 
 namespace {
 
@@ -84,15 +91,15 @@ DiffView::DiffView(const git::Repository &repo, QWidget *parent)
               mComments = comments;
 
               // Invalidate editors.
-              for (QWidget *widget : mFiles) {
-                for (HunkWidget *hunk :
-                     static_cast<FileWidget *>(widget)->hunks())
+              for (FileWidget *file : mFiles) {
+                if (!file)
+                  continue;
+                for (HunkWidget *hunk : file->hunks())
                   hunk->invalidate();
               }
 
               // Load commit comments.
-              if (!canFetchMore())
-                fetchMore();
+              updateCommentWidget();
             });
   }
 
@@ -110,6 +117,25 @@ DiffView::DiffView(const git::Repository &repo, QWidget *parent)
       mLoadingFadein += 0.1;
     viewport()->update();
   });
+
+  // Coalesce releasing editors while scrolling.
+  mReleaseTimer.setSingleShot(true);
+  mReleaseTimer.setInterval(250);
+  connect(&mReleaseTimer, &QTimer::timeout, this, &DiffView::releaseHidden);
+  connect(verticalScrollBar(), &QScrollBar::valueChanged, this,
+          &DiffView::scheduleEditorRelease);
+
+  // Create the files that scroll into view right away, so that their
+  // placeholders aren't shown. Sizes change while loading, which can reveal
+  // more files.
+  connect(verticalScrollBar(), &QScrollBar::valueChanged, this,
+          &DiffView::updateVisibleFiles);
+  mVisibleFilesTimer.setSingleShot(true);
+  mVisibleFilesTimer.setInterval(0);
+  connect(&mVisibleFilesTimer, &QTimer::timeout, this,
+          &DiffView::updateVisibleFiles);
+  connect(verticalScrollBar(), &QScrollBar::rangeChanged, this,
+          &DiffView::scheduleVisibleFilesUpdate);
 }
 
 DiffView::~DiffView() {}
@@ -140,22 +166,26 @@ void DiffView::paintEvent(QPaintEvent *event) {
 }
 
 QWidget *DiffView::file(int index) {
-  fetchAll(index);
-  return mFiles.at(index);
+  if (index < 0 || index >= mFiles.size())
+    return nullptr;
+
+  return loadFile(index);
 }
 
 void DiffView::setDiff(const git::Diff &diff) {
   RepoView *view = RepoView::parentView(this);
   git::Repository repo = view->repo();
 
-  // Disconnect signals.
-  for (const QMetaObject::Connection &connection : mConnections)
-    disconnect(connection);
-  mConnections.clear();
-
-  // Clear state.
-  mFiles.clear();
+  // Clear state. The widgets are deleted along with the old content widget.
+  clearFiles();
   mComments = Account::CommitComments();
+  mSelectedFilesValid = false;
+  resetSearch();
+  // Settings like the font size may have changed.
+  mPlaceholderBase = -1;
+  mFileHeightSum = 0;
+  mFileHeightCount = 0;
+  mPlaceholderEstimate = 0;
 
   // Set data.
   mDiff = diff;
@@ -222,25 +252,7 @@ void DiffView::setDiff(const git::Diff &diff) {
 
   // Generate a diff between the head tree and index.
   loadStagedPatches();
-
-  if (canFetchMore())
-    fetchMore();
-
-  // Load patches on demand.
-  QScrollBar *scrollBar = verticalScrollBar();
-  mConnections.append(
-      connect(scrollBar, &QScrollBar::valueChanged, [this](int value) {
-        if (value > verticalScrollBar()->maximum() / 2 && canFetchMore())
-          fetchMore();
-      }));
-
-  mConnections.append(connect(
-      scrollBar, &QScrollBar::rangeChanged, this,
-      [this](int min, int max) {
-        if (max - min < this->widget()->height() / 2 && canFetchMore())
-          fetchMore();
-      },
-      Qt::QueuedConnection));
+  rebuildFiles();
 
   // Request comments for this diff.
   if (Repository *remoteRepo = view->remoteRepo()) {
@@ -257,17 +269,18 @@ void DiffView::setDiff(const git::Diff &diff) {
 
 bool DiffView::scrollToFile(int index) {
   // Ensure that the given index is loaded.
-  fetchAll(index);
+  if (!file(index))
+    return false;
 
   // Finish layout by processing events. May cause a new diff to
   // be loaded. In that case the scroll widget will be different.
   QWidget *ptr = widget();
   QCoreApplication::processEvents();
-  if (widget() != ptr)
+  if (widget() != ptr || index >= mFiles.size())
     return false;
 
   // Scroll to the widget.
-  verticalScrollBar()->setValue(mFiles.at(index)->y());
+  verticalScrollBar()->setValue(fileSlot(index)->y());
   return true;
 }
 
@@ -314,10 +327,12 @@ void DiffView::diffTreeModelDataChanged(const QModelIndex &topLeft,
       topLeft.data(Qt::CheckStateRole).toInt());
 
   for (auto file : mFiles) {
-    if (file->modelIndex().internalPointer() == topLeft.internalPointer()) {
+    if (file &&
+        file->modelIndex().internalPointer() == topLeft.internalPointer()) {
 
       // Respond to index changes only when file is visible in the diffview
       loadStagedPatches();
+      mStagedPatchesStale = false;
 
       QString filename = file->name();
       git::Patch stagedPatch;
@@ -330,30 +345,122 @@ void DiffView::diffTreeModelDataChanged(const QModelIndex &topLeft,
       return;
     }
   }
+
+  // Files created later need the new staged state.
+  mStagedPatchesStale = true;
 }
 
 void DiffView::updateFiles() {
-  while (mFiles.count()) {
-    auto file = mFiles.takeFirst();
-    mFileWidgetLayout->removeWidget(file);
-    file->deleteLater();
-  }
-  mFiles.clear();
-
-  if (canFetchMore())
-    fetchMore();
+  mSelectedFilesValid = false;
+  resetSearch();
+  rebuildFiles();
 }
-
-void DiffView::prepareSearch() { fetchAll(); }
 
 QList<TextEditor *> DiffView::editors() {
   QList<TextEditor *> editors;
-  for (QWidget *widget : mFiles) {
-    for (HunkWidget *hunk : static_cast<FileWidget *>(widget)->hunks())
-      editors.append(hunk->editor());
+  for (FileWidget *file : mFiles) {
+    if (!file)
+      continue;
+    for (HunkWidget *hunk : file->hunks()) {
+      if (hunk->hasEditor())
+        editors.append(hunk->editor(false));
+    }
   }
 
   return editors;
+}
+
+int DiffView::placeholderHeight(int lines) {
+  if (mPlaceholderBase < 0) {
+    if (!mProbe) {
+      mProbe = new HunkTextEditor(this);
+      mProbe->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+      mProbe->hide();
+    }
+
+    // An editor without content reports the height of its line count. Loaded
+    // hunks end with a newline, which adds an empty line.
+    mProbe->setLineCount(1);
+    mPlaceholderBase = mProbe->sizeHint().height();
+    mProbe->setLineCount(2);
+    mPlaceholderLineHeight = mProbe->sizeHint().height() - mPlaceholderBase;
+  }
+
+  return mPlaceholderBase + qMax(lines, 0) * mPlaceholderLineHeight;
+}
+
+int DiffView::createVisibleEditors() {
+  int top = verticalScrollBar()->value();
+  int bottom = top + viewport()->height();
+  int created = 0;
+  for (FileWidget *file : mFiles) {
+    if (!file)
+      continue;
+
+    QRect fileRect = file->geometry();
+    if (fileRect.bottom() < top || fileRect.top() > bottom)
+      continue;
+
+    for (HunkWidget *hunk : file->hunks()) {
+      if (hunk->hasEditor() || hunk->isHidden())
+        continue;
+
+      QRect rect = hunk->geometry().translated(fileRect.topLeft());
+      if (rect.bottom() >= top && rect.top() <= bottom) {
+        hunk->editor();
+        ++created;
+      }
+    }
+  }
+
+  return created;
+}
+
+void DiffView::scheduleEditorRelease() {
+  // Don't postpone it while scrolling continuously.
+  if (!mReleaseTimer.isActive())
+    mReleaseTimer.start();
+}
+
+void DiffView::releaseHidden() {
+  // Keep a margin of one viewport, so that scrolling back and forth a little
+  // doesn't recreate editors.
+  int height = viewport()->height();
+  int top = verticalScrollBar()->value() - height;
+  int bottom = verticalScrollBar()->value() + 2 * height;
+  QWidget *focus = QApplication::focusWidget();
+  bool popup = QApplication::activePopupWidget();
+  for (int i = 0; i < mFiles.size(); ++i) {
+    FileWidget *file = mFiles.at(i);
+    // Files that haven't been laid out yet have no position.
+    if (!file || file->geometry().isEmpty())
+      continue;
+
+    QRect fileRect = file->geometry();
+    if (fileRect.bottom() < top || fileRect.top() > bottom) {
+      // Keep files the user interacts with or that have unsaved choices, and
+      // the current search match.
+      bool used =
+          popup || (focus && file->isAncestorOf(focus)) ||
+          file->hasUnsavedResolution() ||
+          (mCurrentMatchEditor && file->isAncestorOf(mCurrentMatchEditor));
+      if (!used) {
+        releaseFile(i);
+        continue;
+      }
+    }
+
+    for (HunkWidget *hunk : file->hunks()) {
+      // Hunks that haven't been laid out yet have no position.
+      if (!hunk->hasEditor() || hunk->geometry().isEmpty() ||
+          hunk->editor(false) == mCurrentMatchEditor)
+        continue;
+
+      QRect rect = hunk->geometry().translated(fileRect.topLeft());
+      if (rect.bottom() < top || rect.top() > bottom)
+        hunk->releaseEditor();
+    }
+  }
 }
 
 void DiffView::ensureVisible(TextEditor *editor, int pos) {
@@ -364,27 +471,246 @@ void DiffView::ensureVisible(TextEditor *editor, int pos) {
   file->header()->disclosureButton()->setChecked(true);
 
   QPointer<TextEditor> current(editor);
-  QPointer<FileWidget> currentFile(file);
-  QTimer::singleShot(0, this, [this, current, currentFile, pos] {
-    if (!current || !currentFile || !mFiles.contains(currentFile) ||
-        current->selectionStart() != pos)
+  scrollToMatch(current, pos, 0, -1);
+}
+
+void DiffView::scrollToMatch(QPointer<TextEditor> editor, int pos, int pass,
+                             int lastY) {
+  QTimer::singleShot(0, this, [this, editor, pos, pass, lastY] {
+    if (!editor || editor->selectionStart() != pos)
       return;
 
-    auto hunk = static_cast<HunkWidget *>(current->parentWidget());
-    hunk->layout()->activate();
-    currentFile->layout()->activate();
-    widget()->layout()->activate();
-    int y = current
-                ->mapTo(widget(), QPoint(0, current->pointYFromPosition(pos)))
-                .y();
+    auto file =
+        static_cast<FileWidget *>(editor->parentWidget()->parentWidget());
+    if (!mFiles.contains(file))
+      return;
+
+    int y =
+        editor->mapTo(widget(), QPoint(0, editor->pointYFromPosition(pos))).y();
     QScrollBar *scrollBar = verticalScrollBar();
     int val = scrollBar->value();
     int step = scrollBar->pageStep();
-    if (y < val)
-      scrollBar->setValue(y);
-    else if (y >= val + step)
-      scrollBar->setValue(y - step + current->textHeight(0));
+    if (y < val || y + editor->textHeight(0) > val + step)
+      scrollBar->setValue(y - step / 2);
+
+    // Editors created for hunks that become visible can differ in height from
+    // their placeholders and move the match, so check again once the layout
+    // has caught up.
+    int created = createVisibleEditors();
+    if ((created || y != lastY) && pass < 10)
+      scrollToMatch(editor, pos, pass + 1, y);
   });
+}
+
+void DiffView::resetSearch() {
+  mSearchText.clear();
+  mSearchHighlight = false;
+  mMatches.clear();
+  mCurrentMatch = -1;
+  mCurrentMatchEditor = nullptr;
+  mSearchTexts.clear();
+}
+
+void DiffView::clearSearch() {
+  if (mSearchHighlight) {
+    for (TextEditor *editor : editors())
+      editor->clearHighlights();
+  }
+
+  resetSearch();
+}
+
+void DiffView::applySearchHighlight(TextEditor *editor) {
+  if (mSearchHighlight && !mSearchText.isEmpty())
+    editor->highlightAll(mSearchText);
+}
+
+int DiffView::searchAll(const QString &text) {
+  findMatches(text);
+
+  mSearchHighlight = !text.isEmpty();
+  for (TextEditor *editor : editors()) {
+    if (mSearchHighlight)
+      editor->highlightAll(text);
+    else
+      editor->clearHighlights();
+  }
+
+  return mMatches.size();
+}
+
+void DiffView::searchNext(const QString &text, bool forward, bool advance,
+                          bool indicator) {
+  // The text can change without a new search, e.g. by using the selection.
+  if (text != mSearchText)
+    findMatches(text);
+
+  int count = mMatches.size();
+  if (!count)
+    return;
+
+  if (mCurrentMatch < 0)
+    mCurrentMatch = forward ? 0 : count - 1;
+  else if (advance || !forward)
+    mCurrentMatch = (mCurrentMatch + (forward ? 1 : -1) + count) % count;
+
+  showMatch(mMatches.at(mCurrentMatch), indicator);
+}
+
+void DiffView::showMatch(const SearchMatch &match, bool indicator) {
+  // Create the file of the match and its hunks up to the match. Skipped hunks
+  // only create their editors once they become visible.
+  if (match.file >= mFiles.size())
+    return;
+
+  FileWidget *file = loadFile(match.file);
+  if (!file)
+    return;
+
+  file->fetchAll(match.hunk);
+  QList<HunkWidget *> hunks = file->hunks();
+  if (match.hunk >= hunks.size())
+    return;
+
+  TextEditor *editor = hunks.at(match.hunk)->editor();
+  if (mCurrentMatchEditor && mCurrentMatchEditor != editor)
+    mCurrentMatchEditor->setCurrentMatch(-1, 0);
+  mCurrentMatchEditor = editor;
+
+  if (indicator)
+    editor->setCurrentMatch(match.pos, match.length);
+  else
+    editor->setSel(match.pos, match.pos + match.length);
+
+  ensureVisible(editor, match.pos);
+}
+
+void DiffView::refreshSearch(int file) {
+  mSearchTexts.remove(file);
+  if (mSearchText.isEmpty())
+    return;
+
+  // Keep the current match, which is still there after adding the file.
+  SearchMatch current{-1, -1, -1, 0};
+  if (mCurrentMatch >= 0)
+    current = mMatches.at(mCurrentMatch);
+
+  findMatches(mSearchText);
+  for (int i = 0; i < mMatches.size(); ++i) {
+    const SearchMatch &match = mMatches.at(i);
+    if (match.file == current.file && match.hunk == current.hunk &&
+        match.pos == current.pos) {
+      mCurrentMatch = i;
+      break;
+    }
+  }
+
+  emit searchMatchesChanged(mMatches.size());
+}
+
+void DiffView::findMatches(const QString &text) {
+  mSearchText = text;
+  mMatches.clear();
+  mCurrentMatch = -1;
+  if (text.isEmpty() || !mDiff.isValid())
+    return;
+
+  git::Repository repo = RepoView::parentView(this)->repo();
+  int files = selectedFileIndices().size();
+  for (int f = 0; f < files; ++f) {
+    auto it = mSearchTexts.constFind(f);
+    if (it == mSearchTexts.constEnd())
+      it = mSearchTexts.insert(f, hunkTexts(f, repo));
+
+    const QList<QString> &hunks = it.value();
+    for (int h = 0; h < hunks.size(); ++h) {
+      // Editors address their text in UTF-8 bytes.
+      QStringView content(hunks.at(h));
+      int bytes = 0;
+      int last = 0;
+      int i = content.indexOf(text, 0, Qt::CaseInsensitive);
+      while (i >= 0) {
+        int pos = bytes + content.mid(last, i - last).toUtf8().size();
+        int length = content.mid(i, text.length()).toUtf8().size();
+        mMatches.append({f, h, pos, length});
+        bytes = pos + length;
+        last = i + text.length();
+        i = content.indexOf(text, last, Qt::CaseInsensitive);
+      }
+    }
+  }
+}
+
+QList<QString> DiffView::hunkTexts(int file,
+                                   const git::Repository &repo) const {
+  int pidx = selectedFileIndices()
+                 .at(file)
+                 .data(DiffTreeModel::PatchIndexRole)
+                 .toInt();
+  git::Patch patch = mDiff.patch(pidx);
+  if (!patch.isValid())
+    return {};
+
+  // Only search text that the hunks show.
+  QString path = repo.workdir().filePath(patch.name());
+  FileWidget *fileWidget = file < mFiles.size() ? mFiles.at(file) : nullptr;
+  if (fileWidget) {
+    if (!fileWidget->hasSearchableText())
+      return {};
+  } else if (patch.isBinary() || patch.isLfsPointer() ||
+             (!mLargeDiffsLoaded.contains(file) &&
+              FileWidget::isTooLargeToAutoLoad(patch, path))) {
+    return {};
+  }
+
+  if (patch.isUntracked()) {
+    QFile dev(path);
+    if (QFileInfo(path).isDir() || !dev.open(QFile::ReadOnly))
+      return {};
+
+    QByteArray content = dev.readAll();
+    if (git::Blob::isBinary(content.left(kMaxReadBinary)))
+      return {};
+
+    return {repo.decode(content)};
+  }
+
+  // Mirrors the text HunkWidget::load() puts into the editor.
+  QList<QString> texts;
+  for (int h = 0; h < patch.count(); ++h) {
+    // A resolved conflict only shows the context and the chosen side.
+    char chosen = 0;
+    if (patch.isConflicted()) {
+      switch (patch.conflictResolution(h)) {
+        case git::Patch::Ours:
+          chosen = 'O';
+          break;
+        case git::Patch::Theirs:
+          chosen = 'T';
+          break;
+        case git::Patch::Unresolved:
+          break;
+      }
+    }
+
+    QByteArray content;
+    int lines = patch.lineCount(h);
+    for (int l = 0; l < lines; ++l) {
+      char origin = patch.lineOrigin(h, l);
+      if (chosen && origin != GIT_DIFF_LINE_CONTEXT && origin != chosen)
+        continue;
+
+      if (origin == GIT_DIFF_LINE_CONTEXT_EOFNL ||
+          origin == GIT_DIFF_LINE_ADD_EOFNL ||
+          origin == GIT_DIFF_LINE_DEL_EOFNL)
+        content += '\n';
+      else
+        content += patch.lineContent(h, l);
+    }
+    texts.append(repo.decode(content));
+  }
+
+  return texts;
 }
 
 void DiffView::dropEvent(QDropEvent *event) {
@@ -410,156 +736,287 @@ void DiffView::dragEnterEvent(QDragEnterEvent *event) {
     event->acceptProposedAction();
 }
 
-bool DiffView::canFetchMore() {
-  if (!mFiles.isEmpty()) {
-    FileWidget *lastFile = mFiles.last();
-    if (lastFile->canFetchMore())
-      return true;
-  }
+const QList<QModelIndex> &DiffView::selectedFileIndices() const {
+  if (mSelectedFilesValid)
+    return mSelectedFiles;
 
-  return mDiff.isValid() && mFiles.size() < selectedFileIndices().size();
-}
-
-QList<QModelIndex> DiffView::selectedFileIndices() const {
   auto dtw = static_cast<DoubleTreeWidget *>(mParent);
-  QList<QModelIndex> indices;
+  QSet<QModelIndex> seen;
+  mSelectedFiles.clear();
   for (const QModelIndex &index : dtw->selectedIndices()) {
     for (const QModelIndex &file : mDiffTreeModel->modelIndices(index)) {
-      if (!indices.contains(file))
-        indices.append(file);
+      if (!seen.contains(file)) {
+        seen.insert(file);
+        mSelectedFiles.append(file);
+      }
     }
   }
-  return indices;
+
+  mSelectedFilesValid = true;
+  return mSelectedFiles;
 }
 
-/*!
- * \brief DiffView::fetchMore
- * Fetch maxNewFiles more patches
- * use a while loop with canFetchMore() to get all
- */
-void DiffView::fetchMore(int fetchWidgets) {
-  // Back out early if we're reentrant or lazy loading isn't triggered
-  if (mFetching ||
-      (fetchWidgets >= 0 &&
-       verticalScrollBar()->maximum() - verticalScrollBar()->value() >
-           height() / 2))
-    return;
-  QScopedValueRollback rollback(mFetching, true);
+void DiffView::clearFiles() {
+  mFiles.clear();
+  mFilePlaceholders.clear();
+  mExactPlaceholders.clear();
+  mLargeDiffsLoaded.clear();
+  mStagedPatchesStale = false;
+}
 
-  QVBoxLayout *layout = static_cast<QVBoxLayout *>(widget()->layout());
+QWidget *DiffView::fileSlot(int index) const {
+  if (FileWidget *file = mFiles.at(index))
+    return file;
+  return mFilePlaceholders.at(index);
+}
 
-  // Add widgets.
+QWidget *DiffView::createFilePlaceholder(int height) {
+  QWidget *placeholder = new QWidget(widget());
+  placeholder->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+  placeholder->setFixedHeight(height);
+  // Hidden widgets don't take any space in the layout.
+  placeholder->show();
+  return placeholder;
+}
+
+int DiffView::estimatedFileHeight() {
+  if (mFileHeightCount > 0)
+    return mFileHeightSum / mFileHeightCount;
+
+  // Without any file to go by, assume headers and a hunk with a few lines.
+  return 60 + placeholderHeight(8);
+}
+
+void DiffView::rebuildFiles() {
+  for (int i = 0; i < mFiles.size(); ++i) {
+    QWidget *slot = fileSlot(i);
+    mFileWidgetLayout->removeWidget(slot);
+    slot->hide();
+    slot->deleteLater();
+  }
+  clearFiles();
+
+  if (mDiff.isValid()) {
+    int count = selectedFileIndices().size();
+    mPlaceholderEstimate = estimatedFileHeight();
+    mFiles.resize(count);
+    mExactPlaceholders.resize(count);
+    mFilePlaceholders.reserve(count);
+    for (int i = 0; i < count; ++i) {
+      QWidget *placeholder = createFilePlaceholder(mPlaceholderEstimate);
+      mFileWidgetLayout->addWidget(placeholder);
+      mFilePlaceholders.append(placeholder);
+    }
+  }
+
+  updateCommentWidget();
+  updateVisibleFiles();
+}
+
+FileWidget *DiffView::loadFile(int index) {
+  if (FileWidget *file = mFiles.at(index))
+    return file;
+
   RepoView *view = RepoView::parentView(this);
-  int addedWidgets = 0;
+  const QModelIndex &modelIndex = selectedFileIndices().at(index);
+  int pidx = modelIndex.data(DiffTreeModel::PatchIndexRole).toInt();
+  git::Patch patch = mDiff.patch(pidx);
+  if (!patch.isValid()) {
+    // This diff is stale. Refresh the view.
+    QTimer::singleShot(0, [view]() { view->refresh(); });
+    return nullptr;
+  }
 
-  // Fetch all files
-  bool fetchAll = fetchWidgets < 0 ? true : false;
-  if (fetchWidgets < 0)
-    fetchWidgets = 4;
+  if (mStagedPatchesStale) {
+    loadStagedPatches();
+    mStagedPatchesStale = false;
+  }
 
-  // First load all hunks of last file before loading new files
-  bool fetchFiles = true;
-  if (!mFiles.isEmpty()) {
-    FileWidget *lastFile = mFiles.last();
-    if (lastFile->canFetchMore()) {
-      addedWidgets += lastFile->fetchMore(fetchAll ? -1 : fetchWidgets);
+  auto state = static_cast<git::Index::StagedState>(
+      modelIndex.data(Qt::CheckStateRole).toInt());
+
+  git::Patch staged;
+  const int stagedIndex = mStagedPatches.value(patch.name(), -1);
+  if (stagedIndex != -1)
+    staged = mStagedDiff.patch(stagedIndex);
+
+  git::Repository repo = view->repo();
+  QString name = patch.name();
+  QString path = repo.workdir().filePath(name);
+  bool submodule = repo.lookupSubmodule(name).isValid();
+  FileWidget *file = new FileWidget(this, mDiff, patch, staged, modelIndex,
+                                    name, path, submodule, widget());
+  file->setStageState(state);
+
+  QWidget *placeholder = mFilePlaceholders.at(index);
+  delete mFileWidgetLayout->replaceWidget(placeholder, file);
+  delete placeholder;
+  mFilePlaceholders[index] = nullptr;
+  mFiles[index] = file;
+  file->show();
+
+  if (file->isEmpty()) {
+    DisclosureButton *button = file->header()->disclosureButton();
+    button->setChecked(false);
+    button->setEnabled(false);
+  }
+
+  // Show a large diff again that was loaded before the file was released.
+  if (mLargeDiffsLoaded.contains(index))
+    file->loadLargeDiff();
+
+  // Respond to diagnostic signal.
+  connect(file, &FileWidget::diagnosticAdded, this, &DiffView::diagnosticAdded);
+  connect(file, &FileWidget::stageStateChanged,
+          [this](const QModelIndex index, int state) {
+            /*emit fileStageStateChanged(state);*/
+            mDiffTreeModel->setData(index, state, Qt::CheckStateRole);
+          });
+  connect(file, &FileWidget::diffLoaded, this, [this, index] {
+    mLargeDiffsLoaded.insert(index);
+    refreshSearch(index);
+  });
+  connect(file, &FileWidget::discarded, [this](const QModelIndex &index) {
+    RepoView *view = RepoView::parentView(this);
+    if (!mDiffTreeModel->discard(index)) {
+      QString name = index.data(Qt::DisplayRole).toString();
+      LogEntry *parent = view->addLogEntry(name, FileWidget::tr("Discard"));
+      view->error(parent, FileWidget::tr("discard"), name);
     }
+    view->refresh();
+  });
 
-    // Stop loading files
-    if (fetchAll == false && addedWidgets >= fetchWidgets)
-      fetchFiles = false;
-  }
-
-  if (fetchFiles) {
-    QList<QModelIndex> indices = selectedFileIndices();
-    int count = indices.count();
-
-    for (int i = mFiles.count(); i < count && addedWidgets < fetchWidgets;
-         ++i) {
-
-      int pidx = indices[i].data(DiffTreeModel::PatchIndexRole).toInt();
-      git::Patch patch = mDiff.patch(pidx);
-      if (!patch.isValid()) {
-        // This diff is stale. Refresh the view.
-        QTimer::singleShot(0, [view]() { view->refresh(); });
-        return;
-      }
-
-      auto state = static_cast<git::Index::StagedState>(
-          indices[i].data(Qt::CheckStateRole).toInt());
-
-      git::Patch staged;
-      const int index = mStagedPatches.value(patch.name(), -1);
-      if (index != -1)
-        staged = mStagedDiff.patch(index);
-
-      git::Repository repo = view->repo();
-      QString name = patch.name();
-      QString path = repo.workdir().filePath(name);
-      bool submodule = repo.lookupSubmodule(name).isValid();
-      FileWidget *file = new FileWidget(this, mDiff, patch, staged, indices[i],
-                                        name, path, submodule, widget());
-      file->setStageState(state);
-      mFileWidgetLayout->addWidget(file);
-      addedWidgets += file->hunks().count();
-
-      mFiles.append(file);
-
-      if (file->isEmpty()) {
-        DisclosureButton *button = file->header()->disclosureButton();
-        button->setChecked(false);
-        button->setEnabled(false);
-      }
-
-      // Respond to diagnostic signal.
-      connect(file, &FileWidget::diagnosticAdded, this,
-              &DiffView::diagnosticAdded);
-      connect(file, &FileWidget::stageStateChanged,
-              [this](const QModelIndex index, int state) {
-                /*emit fileStageStateChanged(state);*/
-                mDiffTreeModel->setData(index, state, Qt::CheckStateRole);
-              });
-      connect(file, &FileWidget::discarded, [this](const QModelIndex &index) {
-        RepoView *view = RepoView::parentView(this);
-        if (!mDiffTreeModel->discard(index)) {
-          QString name = index.data(Qt::DisplayRole).toString();
-          LogEntry *parent = view->addLogEntry(name, FileWidget::tr("Discard"));
-          view->error(parent, FileWidget::tr("discard"), name);
-        }
-        view->refresh();
-      });
-    }
-  }
-
-  // Finish layout.
-  if (mFiles.size() == mDiff.count()) {
-    // Add comments widget.
-    if (!mComments.comments.isEmpty())
-      layout->addWidget(new CommentWidget(mComments.comments, widget()));
-
-    layout->addStretch();
-  }
-
-  // Keep loading until the content overflows the viewport, since no scrollbar
-  // signal fires when everything fits on screen.
-  if (!fetchAll && addedWidgets > 0) {
-    QTimer::singleShot(0, this, [this] {
-      if (canFetchMore())
-        fetchMore();
-    });
-  }
+  return file;
 }
 
-void DiffView::fetchAll(int index) {
-  // Load all patches up to and including index.
-  while ((index < 0 || mFiles.size() <= index) && canFetchMore()) {
-    int files = mFiles.size();
-    int hunks = files ? mFiles.last()->hunks().size() : 0;
-    fetchMore(-1);
-    if (mFiles.size() == files &&
-        (!files || mFiles.last()->hunks().size() == hunks))
+void DiffView::releaseFile(int index) {
+  FileWidget *file = mFiles.at(index);
+  if (!file)
+    return;
+
+  // Everything the file showed is restored from the patches and the index
+  // when it's loaded again. Its placeholder keeps the height, so that the
+  // content doesn't move.
+  QWidget *placeholder = createFilePlaceholder(file->height());
+  delete mFileWidgetLayout->replaceWidget(file, placeholder);
+  mFilePlaceholders[index] = placeholder;
+  mExactPlaceholders[index] = true;
+  mFiles[index] = nullptr;
+  file->hide();
+  file->deleteLater();
+}
+
+void DiffView::scheduleVisibleFilesUpdate() { mVisibleFilesTimer.start(); }
+
+void DiffView::updateVisibleFiles() {
+  if (mUpdatingFiles || mFiles.isEmpty() || !isVisible() || !widget())
+    return;
+
+  QScopedValueRollback<bool> guard(mUpdatingFiles, true);
+
+  // Apply pending size changes, so that the positions are up to date.
+  QCoreApplication::sendPostedEvents(nullptr, QEvent::LayoutRequest);
+
+  // Keep the content at the top of the viewport in place when files above it
+  // change their height.
+  QScrollBar *scrollBar = verticalScrollBar();
+  int anchor = -1;
+  int anchorOffset = 0;
+  for (int i = 0; i < mFiles.size(); ++i) {
+    QRect rect = fileSlot(i)->geometry();
+    if (rect.bottom() >= scrollBar->value()) {
+      anchor = i;
+      anchorOffset = scrollBar->value() - rect.top();
       break;
+    }
   }
+
+  auto restoreAnchor = [&] {
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::LayoutRequest);
+    if (anchor >= 0)
+      scrollBar->setValue(fileSlot(anchor)->geometry().top() + anchorOffset);
+  };
+
+  QList<QPointer<FileWidget>> created;
+  for (int pass = 0; pass < 10; ++pass) {
+    // Prepare a bit beyond the viewport, to avoid showing placeholders.
+    int margin = viewport()->height() / 2;
+    int top = scrollBar->value() - margin;
+    int bottom = scrollBar->value() + viewport()->height() + margin;
+    bool changed = false;
+    for (int i = 0; i < mFiles.size(); ++i) {
+      QRect rect = fileSlot(i)->geometry();
+      if (rect.bottom() < top)
+        continue;
+      if (rect.top() > bottom)
+        break;
+
+      FileWidget *file = mFiles.at(i);
+      if (!file) {
+        if ((file = loadFile(i))) {
+          if (!mExactPlaceholders.at(i))
+            created.append(file);
+          changed = true;
+        }
+        continue;
+      }
+
+      // Create more hunks while the area reserved for them is visible.
+      QRect unfetched = file->unfetchedRect();
+      if (!unfetched.isNull() && rect.top() + unfetched.top() <= bottom &&
+          file->canFetchMore()) {
+        file->fetchMore();
+        changed = true;
+      }
+    }
+
+    if (!changed)
+      break;
+
+    restoreAnchor();
+  }
+
+  // Estimate the files that weren't loaded yet from the ones that were.
+  for (FileWidget *file : created) {
+    if (file) {
+      mFileHeightSum += file->height();
+      ++mFileHeightCount;
+    }
+  }
+
+  int estimate = estimatedFileHeight();
+  if (qAbs(estimate - mPlaceholderEstimate) > mPlaceholderEstimate / 5) {
+    mPlaceholderEstimate = estimate;
+    for (int i = 0; i < mFiles.size(); ++i) {
+      if (!mFiles.at(i) && !mExactPlaceholders.at(i))
+        mFilePlaceholders.at(i)->setFixedHeight(estimate);
+    }
+    restoreAnchor();
+  }
+
+  scheduleEditorRelease();
+}
+
+void DiffView::updateCommentWidget() {
+  delete mCommentWidget.data();
+
+  // Comments are only shown with all files of the commit.
+  if (!widget() || !mDiff.isValid() || mComments.comments.isEmpty() ||
+      mFiles.size() != mDiff.count())
+    return;
+
+  mCommentWidget = new CommentWidget(mComments.comments, widget());
+  static_cast<QVBoxLayout *>(widget()->layout())->addWidget(mCommentWidget);
+}
+
+void DiffView::resizeEvent(QResizeEvent *event) {
+  QScrollArea::resizeEvent(event);
+  scheduleVisibleFilesUpdate();
+}
+
+void DiffView::showEvent(QShowEvent *event) {
+  QScrollArea::showEvent(event);
+  scheduleVisibleFilesUpdate();
 }
 
 void DiffView::indexChanged(const QStringList &paths) {
